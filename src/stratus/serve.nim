@@ -48,7 +48,7 @@ proc requestOf(c: var HttpConnection; tags: HttpTags; bodyLimit: int): Request {
   result.meth = ""          # materialised lazily by methodName()
   result.path = c.path
   result.query = c.query
-  result.peer = ""
+  result.peer = $c.peer
 
   # Count first, then fill: one allocation instead of geometric seq growth.
   var n = 0
@@ -107,8 +107,27 @@ proc emit*(x: Exchange; c: var HttpConnection; m: var HttpMsg) {.passive, raises
       c.write(toOpenArray(buf, 0, n - 1))
     c.finish()
   of bkUpgrade:
-    ## The handler owns the streams after this; M3 hands them over.
-    c.respond(m, "")
+    ## The upgraded protocol owns the connection now. The 101 is written by
+    ## hand: `prepare` would add `Connection: close` (the request is not
+    ## keep-alive) and the handler's headers are the whole response.
+    let fd = c.fd
+    var (rd, wr) = c.takeStreams()
+    var head = "HTTP/1.1 101 Switching Protocols\r\n"
+    var i = 0
+    while i < x.pending.headers.len:
+      head.add x.pending.headers[i].name
+      head.add ": "
+      head.add x.pending.headers[i].value
+      head.add "\r\n"
+      inc i
+    head.add "\r\n"
+    wr.write(head)
+    wr.flush()
+    if x.upgradeHook != nil:
+      x.upgradeHook(x, fd, rd, wr)
+    else:
+      wr.close()
+      rd.close()
 
 # -------------------------------------------------------------- serving --
 
